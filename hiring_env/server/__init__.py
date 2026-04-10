@@ -6,6 +6,6 @@
 
 """Hiring Env environment server components."""
 
-from .hiring_env_environment import HiringEnvironment
+from .env import HiringEnvironment
 
 __all__ = ["HiringEnvironment"]

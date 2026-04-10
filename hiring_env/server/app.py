@@ -30,17 +30,17 @@ Usage:
 
 try:
     from openenv.core.env_server.http_server import create_app
-except Exception as e:  # pragma: no cover
+except Exception as e:  
     raise ImportError(
         "openenv is required for the web interface. Install dependencies with '\n    uv sync\n'"
     ) from e
 
 try:
     from ..models import HiringAction, HiringObservation
-    from .hiring_env_environment import HiringEnvironment
+    from .env import HiringEnvironment
 except ModuleNotFoundError:
     from models import HiringAction, HiringObservation
-    from server.hiring_env_environment import HiringEnvironment
+    from hiring_env.server.env import HiringEnvironment
 
 
 # Create the app with web interface and README integration
