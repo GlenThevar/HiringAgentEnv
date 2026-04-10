@@ -1,17 +1,13 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
-#
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
 
-"""
-Hiring Env Environment Implementation.
-
-A simple test environment that echoes back messages sent to it.
-Perfect for testing HTTP server infrastructure.
-"""
 
 from uuid import uuid4
+import os
+import fitz  
+import sqlite3
+import chromadb
+from chromadb.utils import embedding_functions
 
 from openenv.core.env_server.interfaces import Environment
 from openenv.core.env_server.types import State
@@ -23,32 +19,90 @@ except ImportError:
 
 
 class HiringEnvironment(Environment):
-    """
-    A simple echo environment that echoes back messages.
 
-    This environment is designed for testing the HTTP server infrastructure.
-    It maintains minimal state and simply echoes back whatever message it receives.
-
-    Example:
-        >>> env = HiringEnvironment()
-        >>> obs = env.reset()
-        >>> print(obs.echoed_message)  # "Hiring Env environment ready!"
-        >>>
-        >>> obs = env.step(HiringAction(message="Hello"))
-        >>> print(obs.echoed_message)  # "Hello"
-        >>> print(obs.message_length)  # 5
-    """
-
-    # Enable concurrent WebSocket sessions.
-    # Set to True if your environment isolates state between instances.
-    # When True, multiple WebSocket clients can connect simultaneously, each
-    # getting their own environment instance (when using factory mode in app.py).
     SUPPORTS_CONCURRENT_SESSIONS: bool = True
 
     def __init__(self):
         """Initialize the hiring_env environment."""
         self._state = State(episode_id=str(uuid4()), step_count=0)
+        
+        current_dir = os.path.dirname(os.path.abspath(__file__))
+        self.data_dir = os.path.join(current_dir, "data")
+        self.upload_dir = os.path.join(self.data_dir, "resumes")
+        self.db_path = os.path.join(self.data_dir, "hiring.db")
+        self.chroma_path = os.path.join(self.data_dir, "chroma_db")
+        
+        
+        os.makedirs(self.upload_dir, exist_ok=True)
+        
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS candidates (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT,
+                    file_path TEXT,
+                    file_id TEXT
+                )
+            """)
+        
+        self.embedding_fn = embedding_functions.SentenceTransformerEmbeddingFunction(
+            model_name="all-MiniLM-L6-v2"
+        )
+        self.chroma_client = chromadb.PersistentClient(path=self.chroma_path)
+        self.collection = self.chroma_client.get_or_create_collection(
+            name="resume_vectors",
+            embedding_function=self.embedding_fn # type: ignore
+        )
+        
         self._reset_count = 0
+        
+    def ingest_pdf(self, file_id: str, candidate_name: str):
+
+        file_path = os.path.join(self.upload_dir, file_id)
+    
+        if not os.path.exists(file_path):
+            raise FileNotFoundError(f"File {file_id} not found in staging area.")
+
+        try:   
+            doc = fitz.open(file_path)
+            pages_text = []
+            for page_num in range(len(doc)):
+                page = doc[page_num]
+                page_text = str(page.get_text())
+                text = page_text.strip()
+                if text:
+                    pages_text.append(text)
+        
+            full_text = "\n\n".join(pages_text)
+        
+            if not full_text.strip():
+                full_text = "Empty or non-parsable PDF content."
+
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute(
+                    "INSERT INTO candidates (name, file_path, file_id) VALUES (?, ?, ?)",
+                    (candidate_name, file_path, file_id)
+                )
+
+            self.collection.add(
+                documents=[full_text],
+                metadatas=[{
+                    "candidate_name": candidate_name, 
+                    "file_id": file_id,
+                    "type": "resume"
+                }],
+                ids=[file_id] # Using file_id as the unique key in Chroma
+            )
+
+            print(f"Successfully ingested: {candidate_name} ({file_id})")
+            return True
+
+        except Exception as e:
+            print(f" Error during ingestion of {file_id}: {str(e)}")
+        
+            if os.path.exists(file_path):
+                os.remove(file_path)
+            raise e
 
     def reset(self) -> HiringObservation:
         """

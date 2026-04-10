@@ -2,7 +2,11 @@ openenv-core
 fastapi
 uvicorn
 gradio
-
+pydantic
+python-multipart
+pymupdf
+chromadb
+sentence-transformers
 
 
 
