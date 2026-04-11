@@ -60,8 +60,12 @@ async def upload_resume(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Ingestion failed: {str(e)}")
 
+my_theme = gr.themes.Soft()
 ui_blocks = build_ui(hiring_env)
-app = gr.mount_gradio_app(app, ui_blocks, path="/")
+app = gr.mount_gradio_app(app, ui_blocks, path="/", app_kwargs={
+    "title": "AI Hiring Coordinator",
+    "theme": my_theme
+})
 
 def main(host: str = "0.0.0.0", port: int = 8000):
     import uvicorn

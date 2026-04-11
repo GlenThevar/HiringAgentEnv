@@ -1,30 +1,33 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 
-
-from uuid import uuid4
 import os
 import fitz  
 import sqlite3
 import chromadb
-from chromadb.utils import embedding_functions
+import logging
+from uuid import uuid4
+from typing import Dict, Any, Optional, List
 
+from chromadb.utils import embedding_functions
 from openenv.core.env_server.interfaces import Environment
-from openenv.core.env_server.types import State
 
 try:
-    from ..models import HiringAction, HiringObservation
+    from ..models import HiringAction, HiringObservation, HiringState
 except ImportError:
-    from models import HiringAction, HiringObservation
+    from models import HiringAction, HiringObservation, HiringState
 
+
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+logging.getLogger("transformers.modeling_utils").setLevel(logging.ERROR)
 
 class HiringEnvironment(Environment):
 
-    SUPPORTS_CONCURRENT_SESSIONS: bool = True
+    SUPPORTS_CONCURRENT_SESSIONS: bool = False
 
     def __init__(self):
         """Initialize the hiring_env environment."""
-        self._state = State(episode_id=str(uuid4()), step_count=0)
+        self._state = HiringState(episode_id=str(uuid4()), step_count=0)
         
         current_dir = os.path.dirname(os.path.abspath(__file__))
         self.data_dir = os.path.join(current_dir, "data")
@@ -54,8 +57,15 @@ class HiringEnvironment(Environment):
             embedding_function=self.embedding_fn # type: ignore
         )
         
+        self._update_state_counts()
         self._reset_count = 0
         
+        
+    def _update_state_counts(self):
+        self._state.indexed_count = self.collection.count()
+        
+                        
+    
     def ingest_pdf(self, file_id: str, candidate_name: str):
 
         file_path = os.path.join(self.upload_dir, file_id)
@@ -91,8 +101,10 @@ class HiringEnvironment(Environment):
                     "file_id": file_id,
                     "type": "resume"
                 }],
-                ids=[file_id] # Using file_id as the unique key in Chroma
+                ids=[file_id] 
             )
+            
+            self._update_state_counts()
 
             print(f"Successfully ingested: {candidate_name} ({file_id})")
             return True
@@ -105,54 +117,55 @@ class HiringEnvironment(Environment):
             raise e
 
     def reset(self) -> HiringObservation:
-        """
-        Reset the environment.
 
-        Returns:
-            HiringObservation with a ready message
-        """
-        self._state = State(episode_id=str(uuid4()), step_count=0)
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("DELETE FROM candidates")
+            
+        all_data = self.collection.get()
+        if all_data['ids']:
+            self.collection.delete(ids=all_data['ids'])
+            
+        for filename in os.listdir(self.upload_dir):
+            os.remove(os.path.join(self.upload_dir, filename))
+            
+        self._state = HiringState()
+        self._update_state_counts()
+
+        self._state = HiringState(episode_id=str(uuid4()), step_count=0)
         self._reset_count += 1
 
         return HiringObservation(
-            echoed_message="Hiring Env environment ready!",
-            message_length=0,
-            done=False,
-            reward=0.0,
+            message="HARD RESET COMPLETE: All database records, vectors deleted and Outbox cleared.", 
+            search_results=[]
         )
 
-    def step(self, action: HiringAction) -> HiringObservation:  # type: ignore[override]
-        """
-        Execute a step in the environment by echoing the message.
-
-        Args:
-            action: HiringAction containing the message to echo
-
-        Returns:
-            HiringObservation with the echoed message and its length
-        """
+    def step(self, action: HiringAction) -> HiringObservation:  
         self._state.step_count += 1
-
-        message = action.message
-        length = len(message)
-
-        # Simple reward: longer messages get higher rewards
-        reward = length * 0.1
+        
+        msg = "Action complete."
+        current_reward = 0.0
+        search_results = []
+        
+        if action.tool_name == "search_resumes":
+            query = action.arguments.get("query", "")
+            results = self.collection.query(query_texts=[query], n_results=5)
+            ids, docs, metas = results.get('ids'), results.get('documents'), results.get('metadatas')
+            if ids and ids[0] and docs and docs[0]:
+                for i in range(len(ids[0])):
+                    search_results.append({
+                        "id": ids[0][i],
+                        "metadata": metas[0][i] if metas else {},
+                        "preview": str(docs[0][i])[:200] + "..." 
+                    })
+            msg = f"Found {len(search_results)} matches."
+            current_reward = 0.1 if search_results else 0.0 
 
         return HiringObservation(
-            echoed_message=message,
-            message_length=length,
-            done=False,
-            reward=reward,
-            metadata={"original_message": message, "step": self._state.step_count},
+            message=msg, 
+            search_results=search_results,
+            reward=current_reward
         )
 
     @property
-    def state(self) -> State:
-        """
-        Get the current environment state.
-
-        Returns:
-            Current State with episode_id and step_count
-        """
+    def state(self) -> Any:
         return self._state
