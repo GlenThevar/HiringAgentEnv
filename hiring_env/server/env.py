@@ -1,6 +1,3 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
-# All rights reserved.
-
 import os
 import fitz  
 import sqlite3
@@ -37,6 +34,7 @@ class HiringEnvironment(Environment):
         
         
         os.makedirs(self.upload_dir, exist_ok=True)
+        os.makedirs(self.chroma_path, exist_ok=True)
         
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("""
@@ -64,7 +62,6 @@ class HiringEnvironment(Environment):
     def _update_state_counts(self):
         self._state.indexed_count = self.collection.count()
         
-                        
     
     def ingest_pdf(self, file_id: str, candidate_name: str):
 
@@ -108,7 +105,6 @@ class HiringEnvironment(Environment):
 
             print(f"Successfully ingested: {candidate_name} ({file_id})")
             return True
-
         except Exception as e:
             print(f" Error during ingestion of {file_id}: {str(e)}")
         
@@ -117,7 +113,6 @@ class HiringEnvironment(Environment):
             raise e
 
     def reset(self) -> HiringObservation:
-
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("DELETE FROM candidates")
             
