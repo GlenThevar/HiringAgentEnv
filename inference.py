@@ -2,16 +2,17 @@ import asyncio
 import os
 import json
 import textwrap
+import datetime
 from typing import List, Optional
 
 from openai import OpenAI
-from hiring_env.server.client import HiringEnv
-from hiring_env.server.models import HiringAction
+from hiring_env.client import HiringEnv
+from hiring_env.models import HiringAction, HiringObservation
 
 IMAGE_NAME = os.getenv("LOCAL_IMAGE_NAME") 
-API_KEY = os.getenv("HF_TOKEN") or os.getenv("API_KEY")
-API_BASE_URL = os.getenv("API_BASE_URL", "https://router.huggingface.co/v1")
-MODEL_NAME = os.getenv("MODEL_NAME", "Qwen/Qwen2.5-72B-Instruct")
+API_KEY =os.getenv("API_KEY")
+API_BASE_URL = os.getenv("API_BASE_URL", "https://openrouter.ai/api/v1")
+MODEL_NAME = os.getenv("MODEL_NAME", "qwen/qwen-2.5-72b-instruct")
 TASK_NAME = os.getenv("HIRING_ENV_TASK", "easy_schedule")
 BENCHMARK = "hiring_env"
 
@@ -24,17 +25,26 @@ SUCCESS_SCORE_THRESHOLD = 0.99
 MAX_TOTAL_REWARD = 1.0
 
 # Prompt engineering to force the LLM to use our Action Space format
+import datetime
+CURRENT_DATE = datetime.datetime.now().strftime("%Y-%m-%d")
+
+# Prompt engineering to force the LLM to use our Action Space format
 SYSTEM_PROMPT = textwrap.dedent(
-    """
+    f"""
     You are an AI Hiring Assistant. You must complete a specific task by interacting with an environment.
+    
+    CRITICAL CONTEXT: Today's date is {CURRENT_DATE}. All scheduling must happen in the current year.
+
     You have access to the following tools (action_types):
     - "read_email": requires "target_id" (str)
     - "send_email": requires "recipient" (str), "subject" (str), "body" (str)
     - "check_calendar": requires "date_str" (YYYY-MM-DD)
     - "schedule_interview": requires "date_str" (YYYY-MM-DD), "time_str" (HH:MM), "duration_mins" (int)
+    - "search_resumes": requires "body" (str) for search query
+    - "add_to_shortlist": requires "target_id" (str) for candidate ID, and "body" (str) for notes
     
     You MUST respond with ONLY a valid JSON object matching this structure. Do not include markdown blocks or other text.
-    {
+    {{
         "action_type": "your_chosen_action",
         "target_id": "",
         "recipient": "",
@@ -43,7 +53,7 @@ SYSTEM_PROMPT = textwrap.dedent(
         "date_str": "",
         "time_str": "",
         "duration_mins": 0
-    }
+    }}
     """
 ).strip()
 
@@ -61,9 +71,19 @@ def log_end(success: bool, steps: int, score: float, rewards: List[float]) -> No
     rewards_str = ",".join(f"{r:.2f}" for r in rewards)
     print(f"[END] success={str(success).lower()} steps={steps} score={score:.3f} rewards={rewards_str}", flush=True)
 
-def get_model_message(client: OpenAI, step: int, system_msg: str, history: List[str]) -> dict:
+def get_model_message(client: OpenAI, step: int, obs: HiringObservation, history: List[str]) -> dict:
     history_block = "\n".join(history[-4:]) if history else "None"
-    user_prompt = f"Step: {step}\nLast System Message: {system_msg}\nHistory:\n{history_block}\nProvide your next JSON action."
+    
+    # Bundle up what the environment currently looks like
+    state_view = {
+        "system_message": obs.system_message,
+        "inbox": obs.inbox_summary,
+        "open_email": obs.current_email_content,
+        "calendar": obs.calendar_events,
+        "search_results": obs.search_results
+    }
+    
+    user_prompt = f"Step: {step}\nEnvironment State:\n{json.dumps(state_view, indent=2)}\nHistory:\n{history_block}\nBased on the state, provide your next JSON action to complete your task."
     
     try:
         completion = client.chat.completions.create(
@@ -77,7 +97,6 @@ def get_model_message(client: OpenAI, step: int, system_msg: str, history: List[
         )
         text = (completion.choices[0].message.content or "").strip()
         
-        # Strip markdown JSON wrappers if the model ignores the prompt instruction
         if text.startswith("```json"): 
             text = text[7:]
         if text.endswith("```"): 
@@ -87,8 +106,7 @@ def get_model_message(client: OpenAI, step: int, system_msg: str, history: List[
         
     except Exception as exc:
         print(f"[DEBUG] Model request/parse failed: {exc}", flush=True)
-        # Fallback action to prevent script crash
-        return {"action_type": "check_calendar", "date_str": "2026-04-12"}
+        return {"action_type": "search_resumes", "body": "candidates"}
 
 async def main() -> None:
     client = OpenAI(base_url=API_BASE_URL, api_key=API_KEY)
@@ -108,22 +126,21 @@ async def main() -> None:
     log_start(task=TASK_NAME, env=BENCHMARK, model=MODEL_NAME)
 
     try:
-        result = env.reset() 
-        last_system_msg = result.observation.system_message
-        last_reward = 0.0
+        result = await env.reset() 
+        obs = result.observation
 
         for step in range(1, MAX_STEPS + 1):
             if result.done: break
 
             # 1. Get action from LLM as a dictionary
-            action_dict = get_model_message(client, step, last_system_msg, history)
+            action_dict = get_model_message(client, step,obs, history)
             action_str = json.dumps(action_dict)
             
             # 2. Parse dictionary into your Pydantic Model
             action_obj = HiringAction(**action_dict)
 
             # 3. Execute step in environment
-            result = env.step(action_obj)
+            result = await env.step(action_obj)
             obs = result.observation
 
             reward = result.reward or 0.0
@@ -145,7 +162,7 @@ async def main() -> None:
         success = score >= SUCCESS_SCORE_THRESHOLD
 
     finally:
-        env.close()
+        await env.close()
         log_end(success=success, steps=steps_taken, score=score, rewards=rewards)
 
 if __name__ == "__main__":

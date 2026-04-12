@@ -1,30 +1,36 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 
-from uuid import uuid4
 import os
-import fitz  
 import sqlite3
+import logging
+from uuid import uuid4
+import fitz  
 import chromadb
 from chromadb.utils import embedding_functions
+from typing import Dict, Any, Optional, List
 
 from openenv.core.env_server.interfaces import Environment
-from openenv.core.env_server.types import State
 
 try:
-    from ..models import HiringAction, HiringObservation
+    from ..models import HiringAction, HiringObservation, HiringState
 except ImportError:
-    from models import HiringAction, HiringObservation
+    from models import HiringAction, HiringObservation, HiringState
+
+# --- TEAMMATE'S ENV SETUP ---
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+logging.getLogger("transformers.modeling_utils").setLevel(logging.ERROR)
+
 
 class HiringEnvironment(Environment):
-
-    SUPPORTS_CONCURRENT_SESSIONS: bool = True
+    # Teammate updated this to False
+    SUPPORTS_CONCURRENT_SESSIONS: bool = False
 
     def __init__(self):
         """Initialize the hiring_env environment."""
-        self._state = State(episode_id=str(uuid4()), step_count=0)
+        # Teammate updated State to HiringState
+        self._state = HiringState(episode_id=str(uuid4()), step_count=0)
         
-        # --- CHROMADB INIT LOGIC ---
         current_dir = os.path.dirname(os.path.abspath(__file__))
         self.data_dir = os.path.join(current_dir, "data")
         self.upload_dir = os.path.join(self.data_dir, "resumes")
@@ -33,7 +39,9 @@ class HiringEnvironment(Environment):
         
         os.makedirs(self.upload_dir, exist_ok=True)
         
+        # --- UNIFIED DATABASE SETUP ---
         with sqlite3.connect(self.db_path) as conn:
+            # Teammate's resume table
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS candidates (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -42,6 +50,26 @@ class HiringEnvironment(Environment):
                     file_id TEXT
                 )
             """)
+            # Your calendar table
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS calendar_events (
+                    id TEXT PRIMARY KEY,
+                    date_str TEXT,
+                    time_str TEXT,
+                    duration_mins INTEGER,
+                    title TEXT
+                )
+            """)
+            # Your Shortlist Table
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS shortlist (
+                    id TEXT PRIMARY KEY,
+                    candidate_id TEXT,
+                    notes TEXT
+                )
+            """)
+            
+           
         
         self.embedding_fn = embedding_functions.SentenceTransformerEmbeddingFunction(
             model_name="all-MiniLM-L6-v2"
@@ -52,10 +80,14 @@ class HiringEnvironment(Environment):
             embedding_function=self.embedding_fn # type: ignore
         )
         
+        self._update_state_counts()
         self._reset_count = 0
 
+    def _update_state_counts(self):
+        self._state.indexed_count = self.collection.count()
+
     def ingest_pdf(self, file_id: str, candidate_name: str):
-        # --- RESUME PARSING LOGIC ---
+        # --- TEAMMATE'S RESUME PARSING LOGIC ---
         file_path = os.path.join(self.upload_dir, file_id)
     
         if not os.path.exists(file_path):
@@ -91,6 +123,8 @@ class HiringEnvironment(Environment):
                 }],
                 ids=[file_id] 
             )
+            
+            self._update_state_counts()
             print(f"Successfully ingested: {candidate_name} ({file_id})")
             return True
 
@@ -101,14 +135,24 @@ class HiringEnvironment(Environment):
             raise e
 
     def reset(self) -> HiringObservation:
-        """
-        CHANGE 1: Reset now initializes your mock Email and Calendar state 
-        instead of just returning an echo message.
-        """
-        self._state = State(episode_id=str(uuid4()), step_count=0)
+        """UNIFIED RESET: Clears both teammate's data and your calendar data."""
+        
+        # 1. Teammate's Hard Reset Logic (Resumes & Chroma)
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("DELETE FROM candidates")
+            
+        all_data = self.collection.get()
+        if all_data['ids']:
+            self.collection.delete(ids=all_data['ids'])
+            
+        for filename in os.listdir(self.upload_dir):
+            os.remove(os.path.join(self.upload_dir, filename))
+            
+        self._state = HiringState(episode_id=str(uuid4()), step_count=0)
+        self._update_state_counts()
         self._reset_count += 1
         
-        # Initialize Mock Email State for the Hackathon Grader
+        # 2. Your Reset Logic (Mock Emails)
         self.inbox = [
             {
                 "id": "email_001",
@@ -119,41 +163,55 @@ class HiringEnvironment(Environment):
         ]
         self.sent_emails = []
         
-       # ---> UPDATE THIS: Write the mock calendar state to the Database <---
+        # 3. Your Reset Logic (Mock Calendar via SQLite)
         with sqlite3.connect(self.db_path) as conn:
-            # 1. Clear out any old events from previous runs
             conn.execute("DELETE FROM calendar_events")
-            
-            # 2. Insert the specific mock event needed for the grader
             conn.execute("""
                 INSERT INTO calendar_events (id, date_str, time_str, duration_mins, title)
                 VALUES (?, ?, ?, ?, ?)
             """, ("evt_1", "2026-04-12", "10:00", 45, "Technical Interview - Candidate A"))
-        
 
         return HiringObservation(
-            system_message="Environment initialized. Read your inbox to begin.",
+            system_message="HARD RESET COMPLETE. Environment initialized. Read your inbox to begin.",
             inbox_summary=[{"id": e["id"], "sender": e["sender"], "subject": e["subject"]} for e in self.inbox],
             done=False,
-            reward=0.0
+            reward=0.0,
+            search_results=[]
         )
 
     def step(self, action: HiringAction) -> HiringObservation:  # type: ignore[override]
-        """
-        CHANGE 2: The Action Router. This handles the LLM's JSON actions 
-        and applies the strict 0.0 or 1.0 hackathon grading logic.
-        """
+        """UNIFIED ACTION ROUTER: Handles both search_resumes and email/calendar tools."""
         self._state.step_count += 1
         
+        # Base observation setup
         obs = HiringObservation(
-            system_message="Action processed.",
+            system_message="Action complete.",
             inbox_summary=[{"id": e["id"], "sender": e["sender"], "subject": e["subject"]} for e in self.inbox],
+            search_results=[],
             done=False,
-            reward=0  # Default to 0 to enforce strict hackathon rules
+            reward=0.0  
         )
         
         try:
-            if action.action_type == "read_email":
+            # --- resumedb TOOL ---
+            # Note: Checking action.action_type based on your Pydantic model structure
+            if action.action_type == "search_resumes":
+                # Fallback to action.body if they didn't implement 'arguments' in the model yet
+                query = action.body 
+                results = self.collection.query(query_texts=[query], n_results=5)
+                ids, docs, metas = results.get('ids'), results.get('documents'), results.get('metadatas')
+                
+                if ids and ids[0] and docs and docs[0]:
+                    for i in range(len(ids[0])):
+                        obs.search_results.append({
+                            "id": ids[0][i],
+                            "metadata": metas[0][i] if metas else {},
+                            "preview": str(docs[0][i])[:200] + "..." 
+                        })
+                obs.system_message = f"Found {len(obs.search_results)} matches."
+                
+            # --- email and calendar TOOLS ---
+            elif action.action_type == "read_email":
                 email = next((e for e in self.inbox if e["id"] == action.target_id), None)
                 if email:
                     obs.current_email_content = email["body"]
@@ -171,31 +229,45 @@ class HiringEnvironment(Environment):
                 self.sent_emails.append(new_email)
                 obs.system_message = f"Email sent successfully to {action.recipient}."
                 
-                # --- GRADING LOGIC (EASY TASK) ---
-                # To get a 1, the LLM must email candidate.a and include the time "10:00"
+                # Grading Logic
                 if action.recipient == "candidate.a@example.com" and "10:00" in action.body:
-                    obs.reward = 1  # Success!
-                    obs.done = True   # End the episode
+                    obs.reward = 1.0  
+                    obs.done = True   
                     obs.system_message += " Task complete. Perfect response."
                 else:
-                    obs.reward = 0  # Failed attempt, keep trying
+                    obs.reward = 0.0  
             
             elif action.action_type == "check_calendar":
-                events = self.calendar.get(action.date_str, [])
+                with sqlite3.connect(self.db_path) as conn:
+                    conn.row_factory = sqlite3.Row 
+                    cursor = conn.execute(
+                        "SELECT * FROM calendar_events WHERE date_str = ?", 
+                        (action.date_str,)
+                    )
+                    events = [dict(row) for row in cursor.fetchall()]
+                
                 obs.calendar_events = events
                 obs.system_message = f"Retrieved {len(events)} events for {action.date_str}. Events: {events}"
                 
             elif action.action_type == "schedule_interview":
-                if action.date_str not in self.calendar:
-                    self.calendar[action.date_str] = []
+                event_id = f"evt_{uuid4().hex[:6]}"
+                title = action.subject or "Scheduled Interview"
                 
-                new_event = {
-                    "id": f"evt_{uuid4().hex[:6]}",
-                    "time": action.time_str,
-                    "duration": action.duration_mins,
-                    "title": action.subject or "Scheduled Interview"
-                }
-                self.calendar[action.date_str].append(new_event)
+            elif action.action_type == "add_to_shortlist":
+                shortlist_id = f"sl_{uuid4().hex[:6]}"
+                with sqlite3.connect(self.db_path) as conn:
+                    conn.execute("""
+                        INSERT INTO shortlist (id, candidate_id, notes)
+                        VALUES (?, ?, ?)
+                    """, (shortlist_id, action.target_id, action.body))
+                obs.system_message = f"Candidate {action.target_id} added to shortlist."
+                
+                with sqlite3.connect(self.db_path) as conn:
+                    conn.execute("""
+                        INSERT INTO calendar_events (id, date_str, time_str, duration_mins, title)
+                        VALUES (?, ?, ?, ?, ?)
+                    """, (event_id, action.date_str, action.time_str, action.duration_mins, title))
+                
                 obs.system_message = f"Scheduled interview on {action.date_str} at {action.time_str}."
                 
             else:
@@ -208,5 +280,5 @@ class HiringEnvironment(Environment):
         return obs
 
     @property
-    def state(self) -> State:
+    def state(self) -> Any:
         return self._state

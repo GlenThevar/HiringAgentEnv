@@ -1,6 +1,12 @@
-openenv[core]>=0.2.0
-fastapi>=0.115.0
-uvicorn>=0.24.0
+openenv-core
+fastapi
+uvicorn
+gradio
+pydantic
+python-multipart
+pymupdf
+chromadb
+sentence-transformers
 
 
 

@@ -54,9 +54,7 @@ class HiringEnv(
         Returns:
             Dictionary representation suitable for JSON encoding
         """
-        return {
-            "message": action.message,
-        }
+        return action.model_dump()
 
     def _parse_result(self, payload: Dict) -> StepResult[HiringObservation]:
         """
@@ -70,16 +68,19 @@ class HiringEnv(
         """
         obs_data = payload.get("observation", {})
         observation = HiringObservation(
-            echoed_message=obs_data.get("echoed_message", ""),
-            message_length=obs_data.get("message_length", 0),
+            system_message=obs_data.get("system_message", ""),
+            inbox_summary=obs_data.get("inbox_summary", []),
+            current_email_content=obs_data.get("current_email_content"),
+            search_results=obs_data.get("search_results", []),
+            calendar_events=obs_data.get("calendar_events", []),
             done=payload.get("done", False),
-            reward=payload.get("reward"),
-            metadata=obs_data.get("metadata", {}),
+            reward=payload.get("reward", 0.0),
+            metadata=obs_data.get("metadata", {})
         )
 
         return StepResult(
             observation=observation,
-            reward=payload.get("reward"),
+            reward=payload.get("reward", 0.0),
             done=payload.get("done", False),
         )
 
