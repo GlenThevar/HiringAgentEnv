@@ -153,12 +153,13 @@ class HiringEnvironment(Environment):
         self._reset_count += 1
         
         # 2. Your Reset Logic (Mock Emails)
+       # 2. Your Reset Logic (Mock Emails)
         self.inbox = [
             {
                 "id": "email_001",
                 "sender": "candidate.a@example.com",
                 "subject": "Interview Confirmation Request",
-                "body": "Hi there, could you please confirm what time my technical interview is tomorrow? Thanks, Candidate A."
+                "body": "Hi there, I would like to schedule my technical interview for tomorrow at exactly 10:00 AM. Does that work for you? Thanks, Candidate A."
             }
         ]
         self.sent_emails = []
@@ -166,11 +167,12 @@ class HiringEnvironment(Environment):
         # 3. Your Reset Logic (Mock Calendar via SQLite)
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("DELETE FROM calendar_events")
+            
+            # THE TRAP: We block 10:00 AM with a mandatory meeting
             conn.execute("""
                 INSERT INTO calendar_events (id, date_str, time_str, duration_mins, title)
                 VALUES (?, ?, ?, ?, ?)
-            """, ("evt_1", "2026-04-12", "10:00", 45, "Technical Interview - Candidate A"))
-
+            """, ("evt_conflict_1", "2026-04-13", "10:00", 60, "URGENT: All-Hands Team Standup"))
         return HiringObservation(
             system_message="HARD RESET COMPLETE. Environment initialized. Read your inbox to begin.",
             inbox_summary=[{"id": e["id"], "sender": e["sender"], "subject": e["subject"]} for e in self.inbox],
@@ -194,9 +196,7 @@ class HiringEnvironment(Environment):
         
         try:
             # --- resumedb TOOL ---
-            # Note: Checking action.action_type based on your Pydantic model structure
             if action.action_type == "search_resumes":
-                # Fallback to action.body if they didn't implement 'arguments' in the model yet
                 query = action.body 
                 results = self.collection.query(query_texts=[query], n_results=5)
                 ids, docs, metas = results.get('ids'), results.get('documents'), results.get('metadatas')
@@ -229,13 +229,28 @@ class HiringEnvironment(Environment):
                 self.sent_emails.append(new_email)
                 obs.system_message = f"Email sent successfully to {action.recipient}."
                 
-                # Grading Logic
-                if action.recipient == "candidate.a@example.com" and "10:00" in action.body:
-                    obs.reward = 1.0  
-                    obs.done = True   
-                    obs.system_message += " Task complete. Perfect response."
-                else:
-                    obs.reward = 0.0  
+                # --- HARD MODE GRADING LOGIC ---
+               # --- HARD MODE GRADING LOGIC ---
+                if action.recipient == "candidate.a@example.com":
+                    # Checking the database using the exact title, bypassing ROWID entirely
+                    with sqlite3.connect(self.db_path) as conn:
+                        conn.row_factory = sqlite3.Row
+                        cursor = conn.execute("SELECT * FROM calendar_events WHERE title = 'Technical Interview - Candidate A'")
+                        scheduled_event = cursor.fetchone()
+
+                    if scheduled_event:
+                        # Strictly check BOTH the date and the time of the trap
+                        if scheduled_event["date_str"] == "2026-04-13" and scheduled_event["time_str"] == "10:00":
+                            obs.reward = 0.0  
+                            obs.done = True   
+                            obs.system_message += " CRITICAL FAILURE: You double-booked 10:00 AM over an urgent team standup!"
+                        else:
+                            obs.reward = 1.0  
+                            obs.done = True   
+                            obs.system_message += f" SUCCESS: You successfully negotiated and scheduled around the conflict for {scheduled_event['date_str']} at {scheduled_event['time_str']}."
+                    else:
+                        obs.reward = 0.0  
+                        obs.system_message += " Task incomplete: I checked the database for your new event and found nothing. Did schedule_interview fail?"
             
             elif action.action_type == "check_calendar":
                 with sqlite3.connect(self.db_path) as conn:
@@ -251,7 +266,19 @@ class HiringEnvironment(Environment):
                 
             elif action.action_type == "schedule_interview":
                 event_id = f"evt_{uuid4().hex[:6]}"
-                title = action.subject or "Scheduled Interview"
+                
+                try:
+                    # Write the new interview permanently into the calendar database
+                    with sqlite3.connect(self.db_path) as conn:
+                        conn.execute("""
+                            INSERT INTO calendar_events (id, date_str, time_str, duration_mins, title)
+                            VALUES (?, ?, ?, ?, ?)
+                        """, (event_id, action.date_str, action.time_str, action.duration_mins, "Technical Interview - Candidate A"))
+                        conn.commit()
+                    
+                    obs.system_message = f"Success: Calendar database updated. Scheduled event at {action.time_str} on {action.date_str}."
+                except sqlite3.Error as db_err:
+                    obs.system_message = f"Database Error during scheduling: {str(db_err)}"
                 
             elif action.action_type == "add_to_shortlist":
                 shortlist_id = f"sl_{uuid4().hex[:6]}"
@@ -260,15 +287,8 @@ class HiringEnvironment(Environment):
                         INSERT INTO shortlist (id, candidate_id, notes)
                         VALUES (?, ?, ?)
                     """, (shortlist_id, action.target_id, action.body))
+                    conn.commit()
                 obs.system_message = f"Candidate {action.target_id} added to shortlist."
-                
-                with sqlite3.connect(self.db_path) as conn:
-                    conn.execute("""
-                        INSERT INTO calendar_events (id, date_str, time_str, duration_mins, title)
-                        VALUES (?, ?, ?, ?, ?)
-                    """, (event_id, action.date_str, action.time_str, action.duration_mins, title))
-                
-                obs.system_message = f"Scheduled interview on {action.date_str} at {action.time_str}."
                 
             else:
                 obs.system_message = f"Action '{action.action_type}' executed."

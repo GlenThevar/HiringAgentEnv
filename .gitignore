@@ -2,15 +2,13 @@
 venv/
 env/
 
-# Environment Variables & Secrets
-.env
-inference.py  # ONLY add this if you hardcoded your API key in it!
+
 
 # Databases & Resumes
 hiring_env/server/data/
 *.db
 *.sqlite3
 
-# Python Cache
-__pycache__/
-*.pyc
+    # Python Cache
+    __pycache__/
+    *.pyc
