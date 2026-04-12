@@ -135,7 +135,7 @@ class HiringEnvironment(Environment):
             raise e
 
     def reset(self) -> HiringObservation:
-        """UNIFIED RESET: Clears both teammate's data and your calendar data."""
+         
         
         # 1. Teammate's Hard Reset Logic (Resumes & Chroma)
         with sqlite3.connect(self.db_path) as conn:
